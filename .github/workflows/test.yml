@@ -1,0 +1,34 @@
+name: Testler
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Birim testleri
+        run: zig build test --summary all
+      - name: Derleme
+        run: zig build && ./zig-out/bin/kovan --version
+      - name: Sahte skill'lerle duman testi
+        run: |
+          export HOME="$RUNNER_TEMP/ev"
+          mkdir -p "$HOME/.claude/skills/pdf" "$HOME/.codex/skills/pdf" "$HOME/.agents"
+          printf -- '---\nname: pdf\ndescription: PDF okur\n---\n' > "$HOME/.claude/skills/pdf/SKILL.md"
+          printf -- '---\nname: pdf\ndescription: PDF okur (eski)\n---\n' > "$HOME/.codex/skills/pdf/SKILL.md"
+          ./zig-out/bin/kovan durum
+          ./zig-out/bin/kovan durum --json | tee out.json
+          grep -q '"unique_skills":1' out.json
+          grep -q '"differing":1' out.json
+      - name: Dört platform için derleme
+        run: |
+          for t in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
+            zig build -Dtarget=$t --prefix out/$t
+            ls -la out/$t/bin/kovan
+          done

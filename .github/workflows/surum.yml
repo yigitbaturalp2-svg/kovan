@@ -1,0 +1,30 @@
+name: Sürüm
+
+# v0.1.0 gibi bir etiket gönderilince macOS ve Linux ikililerini derleyip sürüme ekler.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  surum:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Derle
+        run: |
+          mkdir -p dist
+          for t in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
+            zig build -Dtarget=$t --prefix out/$t
+            cp out/$t/bin/kovan dist/kovan-$t
+          done
+          cd dist && sha256sum kovan-* > SHA256SUMS && cat SHA256SUMS
+      - name: Sürüme ekle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Kovan $GITHUB_REF_NAME" --notes "macOS ve Linux için hazır ikililer. Kurulum: README."

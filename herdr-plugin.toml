@@ -1,0 +1,32 @@
+id = "kovan"
+name = "Kovan"
+version = "0.1.0"
+min_herdr_version = "0.7.4"
+description = "Ajan ve skill paneli: kim çalışıyor, kim onay bekliyor, hangi skill hangi ajanda. Hızlı, olay tabanlı, tek ikili."
+platforms = ["linux", "macos"]
+
+# Kurulumda: Zig 0.16 varsa kaynaktan derler, yoksa sürüm sayfasından hazır ikiliyi indirir.
+[[build]]
+command = ["sh", "kur.sh"]
+
+# Açılır pencere: herdr'nin üstünde, düzeni bozmadan.
+[[panes]]
+id = "panel"
+title = "Kovan"
+placement = "popup"
+width = "90%"
+height = "85%"
+command = ["bin/kovan"]
+
+# Yan bölme: sürekli açık kalsın, istatistik birikmeye devam etsin.
+[[panes]]
+id = "yan"
+title = "Kovan"
+placement = "split"
+command = ["bin/kovan"]
+
+[[actions]]
+id = "ac"
+title = "Kovan'ı aç"
+contexts = ["workspace"]
+command = ["sh", "-c", "exec \"$HERDR_BIN_PATH\" plugin pane open --plugin kovan --entrypoint panel"]

@@ -1,0 +1,7 @@
+.{
+    .name = .kovan,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+    .paths = .{""},
+    .fingerprint = 0xcd15544f9771eb51,
+}

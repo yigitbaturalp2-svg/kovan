@@ -1,0 +1,7 @@
+{
+  "place": "bottom",
+  "size": 26,
+  "palette": [
+    { "title": "Kovan: ajan ve skill paneli", "command": "kovan.open", "words": "kovan agents skills istatistik ajan" }
+  ]
+}
