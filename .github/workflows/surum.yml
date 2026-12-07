@@ -27,4 +27,5 @@ jobs:
       - name: Sürüme ekle
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Kovan $GITHUB_REF_NAME" --notes "macOS ve Linux için hazır ikililer. Kurulum: README."
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Kovan $GITHUB_REF_NAME" --notes "macOS ve Linux için hazır ikililer. Kurulum için README dosyasına bakın."
