@@ -40,6 +40,20 @@ Kapatılan skill silinmez; `~/.local/state/kovan/kapali/<ajan>/` altına taşın
 
 Ölçüm: aynı deneme verisi (4 ajan klasörü, 25 skill), `hyperfine` ile 20 tekrar, Apple M serisi, macOS. Kovan tarafı `kovan durum --json` (tüm tarama dahil), skillshare tarafı panelin bir yenilemede çalıştırdığı komutların aynısı: [`belgeler/ss-yenile.sh`](belgeler/ss-yenile.sh). Ham sonuçlar [`belgeler/hiz-olcum.json`](belgeler/hiz-olcum.json), grafiği üreten betik [`belgeler/grafik.py`](belgeler/grafik.py).
 
+### Gerçek herdr-app penceresinde, 1 dakika
+
+Yukarıdaki ölçüm tek bir yenilemeyi ölçüyor. Bunu bir de gerçek kullanımda denedim: aynı herdr-app penceresine hem skillshare'in yayımlanmış panelini (galerideki `skillshare-mod`, kendi tarifine göre kuruldu) hem Kovan'ı ekledim ve her durumu 60 saniye ölçtüm.
+
+| Durum (60 sn) | Başlayan süreç | skillshare + git çağrısı | İşlemci zamanı (herdr-app + herdr-core + panel) |
+|---|---|---|---|
+| İki panel de kapalı (taban) | 175 | 0 | 0,85 sn |
+| **skillshare paneli açık** | **478** | **66** | **9,82 sn** |
+| **Kovan açık** | 220 | **0** | **0,70 sn** |
+
+- skillshare paneli açıkken pencere dakikada yaklaşık **9 saniye fazladan işlemci** harcıyor (bir çekirdeğin %15'i) ve dakikada **~300 fazladan süreç** başlatıyor.
+- Kovan açıkken değerler tabanla aynı. Kovan'ın kendisi bu bir dakikada **0,03 sn** işlemci ve **2,3 MB** bellek kullandı, hiç süreç başlatmadı.
+- "Başlayan süreç" bilgisayarın tamamında sayılır, bu yüzden tabanda da macOS'un kendi işleri görünür (dakikada ~175); fark önemli olan. skillshare ve git çağrıları, araya konan küçük sayaç betikleriyle tek tek sayıldı. Ölçüm betiği: [`belgeler/pencere-olc.sh`](belgeler/pencere-olc.sh).
+
 Adil olmak için: skillshare çok daha fazlasını yapar (kurma, eşitleme, MCP, git). Kovan onun yerine geçmeye çalışmıyor; herdr'nin içinde sürekli açık durabilecek kadar hafif bir gösterge ve hızlı bir yönetici olmayı hedefliyor.
 
 Hızın kaynağı:
