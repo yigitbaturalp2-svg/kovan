@@ -4,6 +4,7 @@
 //! `agent.list` okur, sonra `events.subscribe` ile durum değişikliklerini
 //! dinler. Yeni bir bölme açılınca ya da kapanınca abonelik yenilenir.
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys.zig");
 const c = std.c;
 const json = std.json;
@@ -132,11 +133,18 @@ pub const Conn = struct {
     fd: sys.Fd,
     buf: std.ArrayList(u8) = .empty,
     start: usize = 0,
+    searched: usize = 0,
+    line_end: ?usize = null,
 
     pub fn connect(path: []const u8) !Conn {
         const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
         if (fd < 0) return error.SocketFailed;
         errdefer sys.close(fd);
+        if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) return error.SocketFailed;
+        if (builtin.os.tag == .macos) {
+            const enabled: c_int = 1;
+            _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &enabled, @sizeOf(c_int));
+        }
         var addr = std.mem.zeroes(c.sockaddr.un);
         addr.family = c.AF.UNIX;
         if (path.len >= addr.path.len) return error.NameTooLong;
@@ -156,6 +164,8 @@ pub const Conn = struct {
             const rest = self.buf.items.len - self.start;
             std.mem.copyForwards(u8, self.buf.items[0..rest], self.buf.items[self.start..]);
             self.buf.items.len = rest;
+            self.searched -= self.start;
+            if (self.line_end) |end| self.line_end = end - self.start;
             self.start = 0;
         }
         var chunk: [65536]u8 = undefined;
@@ -165,29 +175,67 @@ pub const Conn = struct {
             return false;
         }
         if (n == 0) return false;
+        if (self.buf.items.len + @as(usize, @intCast(n)) > 16 * 1024 * 1024) return error.ResponseTooLarge;
         try self.buf.appendSlice(gpa, chunk[0..@intCast(n)]);
         return true;
     }
 
+    fn hasLine(self: *Conn) bool {
+        if (self.line_end != null) return true;
+        if (std.mem.indexOfScalarPos(u8, self.buf.items, self.searched, '\n')) |end| {
+            self.line_end = end;
+            return true;
+        }
+        self.searched = self.buf.items.len;
+        return false;
+    }
+
     pub fn nextLine(self: *Conn) ?[]const u8 {
-        const rest = self.buf.items[self.start..];
-        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse return null;
-        self.start += nl + 1;
-        return rest[0..nl];
+        if (!self.hasLine()) return null;
+        const end = self.line_end.?;
+        const line = self.buf.items[self.start..end];
+        self.start = end + 1;
+        self.searched = self.start;
+        self.line_end = null;
+        return line;
     }
 
     /// İstek gönderir ve yanıt satırını bekler (en fazla `timeout_ms`).
     pub fn request(self: *Conn, gpa: std.mem.Allocator, line: []const u8, timeout_ms: i32) ![]u8 {
-        try sys.writeAll(self.fd, line);
-        try sys.writeAll(self.fd, "\n");
+        return self.requestCancelable(gpa, line, timeout_ms, null);
+    }
+
+    pub fn requestCancelable(self: *Conn, gpa: std.mem.Allocator, line: []const u8, timeout_ms: i32, cancel: ?*const std.atomic.Value(bool)) ![]u8 {
+        try self.send(line);
+        try self.send("\n");
         const deadline = sys.nowMs() + timeout_ms;
         while (true) {
             if (self.nextLine()) |l| return gpa.dupe(u8, l);
+            if (cancel) |flag| if (flag.load(.acquire)) return error.Canceled;
             const left = deadline - sys.nowMs();
             if (left <= 0) return error.Timeout;
             var pfd = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.IN, .revents = 0 }};
-            _ = c.poll(&pfd, 1, @intCast(left));
+            const wait = if (cancel != null) @min(left, 100) else left;
+            const ready = c.poll(&pfd, 1, @intCast(wait));
+            if (ready == 0) continue;
+            if (ready < 0) {
+                if (sys.errno(ready) == .INTR) continue;
+                return error.PollFailed;
+            }
             if (!try self.fill(gpa)) return error.Closed;
+        }
+    }
+
+    fn send(self: *Conn, bytes: []const u8) !void {
+        var pending = bytes;
+        while (pending.len > 0) {
+            const flags = if (builtin.os.tag == .linux) c.MSG.NOSIGNAL else 0;
+            const written = c.send(self.fd, pending.ptr, pending.len, flags);
+            if (written <= 0) {
+                if (written < 0 and sys.errno(written) == .INTR) continue;
+                return error.WriteFailed;
+            }
+            pending = pending[@intCast(written)..];
         }
     }
 };
@@ -227,6 +275,104 @@ pub fn coreSocketPath(buf: []u8) ?[]const u8 {
     };
     const name = std.fmt.allocPrint(a, "{s}.sock", .{session}) catch return null;
     return std.fs.path.join(a, &.{ state, "herdr-core", session, name }) catch null;
+}
+
+/// herdr-app'in yerel kontrol soketi.
+fn appRequest(gpa: std.mem.Allocator, request: anytype, timeout_ms: i32) !json.Parsed(json.Value) {
+    var path_buf: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&path_buf);
+    const a = fba.allocator();
+    const dir = if (sys.getenv("HERDR_APP_HOME")) |h| h else blk: {
+        const base = if (sys.getenv("XDG_CONFIG_HOME")) |x| x else (try std.fs.path.join(a, &.{ sys.getenv("HOME") orelse return error.NoHome, ".config" }));
+        break :blk try std.fs.path.join(a, &.{ base, "herdr-app" });
+    };
+    const path = try std.fs.path.join(a, &.{ dir, "herdr-app.sock" });
+    var conn = try Conn.connect(path);
+    defer conn.deinit(gpa);
+    const line = try std.json.Stringify.valueAlloc(gpa, request, .{});
+    defer gpa.free(line);
+    const resp = try conn.request(gpa, line, timeout_ms);
+    defer gpa.free(resp);
+    return json.parseFromSlice(json.Value, gpa, resp, .{ .allocate = .alloc_always });
+}
+
+pub fn appCommand(gpa: std.mem.Allocator, command: []const u8, args: anytype) bool {
+    const reply = appRequest(gpa, .{ .do = command, .args = args }, 3000) catch return false;
+    defer reply.deinit();
+    return appAccepted(reply.value);
+}
+
+fn appAccepted(reply: json.Value) bool {
+    if (reply != .object) return false;
+    if (reply.object.get("error")) |problem| {
+        if (problem != .null) return false;
+    }
+    if (reply.object.get("ok")) |ok| return ok == .bool and ok.bool;
+    return true;
+}
+
+/// Herdr App uzak terminalleri yalnızca aynı makinenin çalışma alanında açar.
+pub fn openAppTerminal(gpa: std.mem.Allocator, io: std.Io, machine: []const u8, cancel: *const std.atomic.Value(bool)) !?[]const u8 {
+    const app_alloc = std.heap.c_allocator;
+    const initial = appRequest(app_alloc, .{ .ls = true }, 500) catch return null;
+    defer initial.deinit();
+    const spaces = appSpaces(initial.value) orelse return null;
+    var existing: ?[]const u8 = null;
+    for (spaces) |space| {
+        if (!std.mem.eql(u8, str(space, "machine") orelse continue, machine)) continue;
+        existing = str(space, "id") orelse continue;
+        break;
+    }
+    const opened = (if (existing) |id|
+        appRequest(app_alloc, .{ .do = "tab.new", .args = .{ .space = id } }, 3000)
+    else
+        appRequest(app_alloc, .{ .do = "space.new", .args = .{ .machine = machine, .name = machine } }, 3000)) catch
+        return error.AppTerminalTimeout;
+    defer opened.deinit();
+    if (!appAccepted(opened.value)) return error.AppTerminalRejected;
+
+    const deadline = sys.nowMs() + 3000;
+    while (sys.nowMs() < deadline and !cancel.load(.acquire)) {
+        const current = appRequest(app_alloc, .{ .ls = true }, 500) catch break;
+        defer current.deinit();
+        if (newAppTerminal(initial.value, current.value, machine)) |address| return try gpa.dupe(u8, address);
+        io.sleep(.fromMilliseconds(100), .awake) catch break;
+    }
+    return if (cancel.load(.acquire)) error.Canceled else error.AppTerminalTimeout;
+}
+
+fn appSpaces(layout: json.Value) ?[]const json.Value {
+    const spaces = field(layout, &.{"spaces"}) orelse return null;
+    return if (spaces == .array) spaces.array.items else null;
+}
+
+fn appItems(node: json.Value, key: []const u8) []const json.Value {
+    const items = field(node, &.{key}) orelse return &.{};
+    return if (items == .array) items.array.items else &.{};
+}
+
+fn appHasTerminal(layout: json.Value, address: []const u8) bool {
+    for (appSpaces(layout) orelse return false) |space| {
+        for (appItems(space, "tabs")) |tab| {
+            for (appItems(tab, "terminals")) |term| {
+                if (std.mem.eql(u8, str(term, "terminal") orelse continue, address)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn newAppTerminal(old: json.Value, current: json.Value, machine: []const u8) ?[]const u8 {
+    for (appSpaces(current) orelse return null) |space| {
+        if (!std.mem.eql(u8, str(space, "machine") orelse continue, machine)) continue;
+        for (appItems(space, "tabs")) |tab| {
+            for (appItems(tab, "terminals")) |term| {
+                const terminal = str(term, "terminal") orelse continue;
+                if (!appHasTerminal(old, terminal)) return terminal;
+            }
+        }
+    }
+    return null;
 }
 
 /// Ajan bilgisinin geldiği yer.
@@ -531,10 +677,15 @@ pub const Hub = struct {
         sys.appendFile(path, line) catch {};
     }
 
+    pub fn hasBufferedEvent(self: *Hub) bool {
+        if (self.sub) |*s| return s.hasLine();
+        return false;
+    }
+
     /// Abonelik soketinden gelen olayları işler. Değişiklik olduysa true.
-    pub fn pump(self: *Hub, now: i64) bool {
+    pub fn pump(self: *Hub, now: i64, read_ready: bool) bool {
         const s = if (self.sub) |*x| x else return false;
-        const open = s.fill(self.gpa) catch false;
+        const open = if (read_ready) s.fill(self.gpa) catch false else true;
         var changed = false;
         var need_resync = false;
         while (s.nextLine()) |line| {
@@ -583,7 +734,7 @@ pub const Hub = struct {
                 }
                 need_resync = true;
             } else if (std.mem.eql(u8, ev, "pane_updated")) {
-                const pane = data.object.get("pane") orelse continue;
+                const pane = field(data, &.{"pane"}) orelse continue;
                 const pane_id = str(pane, "pane_id") orelse continue;
                 if (self.find(pane_id)) |a| {
                     if (str(pane, "agent_name")) |n| replace(self.gpa, &a.name, n) catch {};
@@ -618,24 +769,9 @@ pub const Hub = struct {
         return p.value == .object and p.value.object.get("result") != null;
     }
 
-    /// herdr-app penceresine `agent.focus` gönderir (kendi kontrol soketi üzerinden).
     fn focusApp(self: *Hub, terminal: []const u8) bool {
-        var pbuf: [1024]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&pbuf);
-        const a = fba.allocator();
-        const dir = if (sys.getenv("HERDR_APP_HOME")) |h| h else blk: {
-            const base = if (sys.getenv("XDG_CONFIG_HOME")) |x| x else (std.fs.path.join(a, &.{ sys.getenv("HOME") orelse return false, ".config" }) catch return false);
-            break :blk std.fs.path.join(a, &.{ base, "herdr-app" }) catch return false;
-        };
-        const path = std.fs.path.join(a, &.{ dir, "herdr-app.sock" }) catch return false;
-        var conn = Conn.connect(path) catch return false;
-        defer conn.deinit(self.gpa);
-        var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "{{\"do\":\"agent.focus\",\"args\":{{\"terminal\":\"{s}\"}}}}", .{terminal}) catch return false;
-        const resp = conn.request(self.gpa, line, 3000) catch return false;
-        defer self.gpa.free(resp);
         self.requests += 1;
-        return std.mem.indexOf(u8, resp, "\"error\"") == null;
+        return appCommand(self.gpa, "agent.focus", .{ .terminal = terminal });
     }
 
     pub fn tick(self: *Hub, now: i64) void {
@@ -766,4 +902,31 @@ test "agent status accounting" {
     // 0-10 sn aralığında en kritik durum "onay bekliyor".
     try std.testing.expectEqual(Status.blocked, a.bucketAt(0).?);
     try std.testing.expectEqual(Status.working, a.bucketAt(1).?);
+}
+
+test "socket line parser retains complete and partial buffered notifications" {
+    const gpa = std.testing.allocator;
+    var conn: Conn = .{ .fd = -1 };
+    defer conn.buf.deinit(gpa);
+    try conn.buf.appendSlice(gpa, "ack\nstatus\npart");
+    try std.testing.expectEqualStrings("ack", conn.nextLine().?);
+    try std.testing.expect(conn.hasLine());
+    try std.testing.expectEqualStrings("status", conn.nextLine().?);
+    try std.testing.expect(conn.nextLine() == null);
+    try conn.buf.appendSlice(gpa, "ial\n");
+    try std.testing.expectEqualStrings("partial", conn.nextLine().?);
+    try std.testing.expect(conn.nextLine() == null);
+}
+
+test "Herdr App layout distinguishes attached remote terminals from other panes" {
+    const reply = "{\"spaces\":[{\"machine\":\"box\",\"tabs\":[{\"terminals\":[{\"terminal\":\"box/t1\"},{\"terminal\":\"t2\"}]}]}]}";
+    const parsed = try json.parseFromSlice(json.Value, std.testing.allocator, reply, .{});
+    defer parsed.deinit();
+    try std.testing.expect(appHasTerminal(parsed.value, "box/t1"));
+    try std.testing.expect(!appHasTerminal(parsed.value, "t1"));
+    try std.testing.expect(!appHasTerminal(parsed.value, "box/t10"));
+    try std.testing.expect(!appHasTerminal(.null, "box/t1"));
+    try std.testing.expectEqualStrings("box/t1", newAppTerminal(.null, parsed.value, "box").?);
+    try std.testing.expect(newAppTerminal(parsed.value, parsed.value, "box") == null);
+    try std.testing.expect(newAppTerminal(.null, parsed.value, "other") == null);
 }

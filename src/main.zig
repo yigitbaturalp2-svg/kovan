@@ -1,8 +1,9 @@
-//! Kovan: herdr için hızlı ajan ve skill paneli (TUI).
+//! Kovan: herdr için ajan, skill ve makine paneli (TUI).
 const std = @import("std");
 const sys = @import("sys.zig");
 const herdr = @import("herdr.zig");
 const skills = @import("skills.zig");
+const machines = @import("machines.zig");
 const c = std.c;
 
 pub const version = "0.1.0";
@@ -106,6 +107,16 @@ const Ui = struct {
         self.x += displayWidth(t);
     }
 
+    fn safe(self: *Ui, style: []const u8, value: []const u8) void {
+        var buf: [1024]u8 = undefined;
+        const bytes = value[0..@min(buf.len, value.len)];
+        for (bytes, buf[0..bytes.len]) |byte, *out| {
+            out.* = if (byte < 32 or byte == 127) ' ' else byte;
+        }
+        const clean = buf[0..bytes.len];
+        if (std.unicode.utf8ValidateSlice(clean)) self.s(style, clean) else self.s(style, "[geçersiz metin]");
+    }
+
     fn p(self: *Ui, style: []const u8, comptime fmt: []const u8, args: anytype) void {
         var buf: [1024]u8 = undefined;
         const t = std.fmt.bufPrint(&buf, fmt, args) catch return;
@@ -182,7 +193,34 @@ fn fmtAgo(buf: []u8, then: i64) []const u8 {
 }
 
 // ------------------------------------------------------------------ uygulama
-const Tab = enum { agents, skills, stats };
+const Tab = enum { agents, skills, stats, machines };
+
+const MachineForm = struct {
+    fields: [3]std.ArrayList(u8) = .{ .empty, .empty, .empty },
+    field: usize = 0,
+    arena: std.heap.ArenaAllocator,
+    hosts: [][]const u8 = &.{},
+
+    fn init(gpa: std.mem.Allocator, home: []const u8) MachineForm {
+        var form: MachineForm = .{ .arena = .init(gpa) };
+        const a = form.arena.allocator();
+        const path = std.fs.path.join(a, &.{ home, ".ssh", "config" }) catch return form;
+        const config = sys.readFile(a, path, 512 * 1024) catch return form;
+        form.hosts = machines.suggestHosts(a, config) catch &.{};
+        return form;
+    }
+
+    fn suggest(self: *const MachineForm) ?[]const u8 {
+        if (self.field == 0 or self.field >= self.fields.len) return null;
+        const text = self.fields[self.field].items;
+        const base = if (std.mem.lastIndexOfScalar(u8, text, ',')) |i| i + 1 else 0;
+        const prefix = std.mem.trimStart(u8, text[base..], " ");
+        for (self.hosts) |host| {
+            if (std.mem.startsWith(u8, host, prefix) and host.len > prefix.len) return host[prefix.len..];
+        }
+        return null;
+    }
+};
 
 const App = struct {
     gpa: std.mem.Allocator,
@@ -209,6 +247,23 @@ const App = struct {
     running: bool = true,
     order: std.ArrayList(usize) = .empty,
     visible: std.ArrayList(usize) = .empty,
+    visible_revision: ?u32 = null,
+    agent_order_dirty: bool = true,
+    io: std.Io,
+    machine_job: ?*machines.Job = null,
+    machine_list: ?*machines.Job = null,
+    machine_list_job: ?*machines.Job = null,
+    machine_detail: ?*machines.Job = null,
+    machine_stale: bool = false,
+    machine_refresh: i64 = 0,
+    machine_sel: usize = 0,
+    machine_scroll: usize = 0,
+    comparison_arena: std.heap.ArenaAllocator,
+    comparison_revision: ?u32 = null,
+    comparison_rows: []machines.Difference = &.{},
+    machine_form: ?MachineForm = null,
+    machine_remove: bool = false,
+    subprocesses: usize = 0,
 
     fn say(self: *App, ok: bool, text: []const u8, now: i64) void {
         const n = @min(text.len, self.msg_buf.len);
@@ -235,6 +290,7 @@ const App = struct {
                 continue;
             }
             i += 1;
+            if (self.tab == .machines and self.machineKey(b, now)) continue;
             if (self.filtering) {
                 switch (b) {
                     0x1b => {
@@ -252,6 +308,7 @@ const App = struct {
                     else => if (b >= 0x20) self.filter.append(self.gpa, b) catch {},
                 }
                 self.sel_skill = 0;
+                self.visible_revision = null;
                 continue;
             }
             switch (b) {
@@ -259,10 +316,12 @@ const App = struct {
                 '1' => self.tab = .agents,
                 '2' => self.tab = .skills,
                 '3' => self.tab = .stats,
+                '4' => self.tab = .machines,
                 '\t' => self.tab = switch (self.tab) {
                     .agents => .skills,
                     .skills => .stats,
-                    .stats => .agents,
+                    .stats => .machines,
+                    .machines => .agents,
                 },
                 'k' => self.move(0, -1),
                 'j' => self.move(0, 1),
@@ -270,11 +329,11 @@ const App = struct {
                 'l' => self.move(1, 0),
                 '/' => if (self.tab == .skills) {
                     self.filtering = true;
-                    self.filter.clearRetainingCapacity();
+                    self.clearFilter();
                 },
-                0x1b => self.filter.clearRetainingCapacity(),
+                0x1b => self.clearFilter(),
                 'r' => {
-                    self.inv.scan() catch {};
+                    self.inv.scan(.full) catch return self.say(false, "Skill envanteri okunamadı", now);
                     var buf: [128]u8 = undefined;
                     const t = std.fmt.bufPrint(&buf, "yeniden tarandı: {d} skill, {d:.2} ms", .{ self.inv.totalUnique(), @as(f64, @floatFromInt(self.inv.scan_us)) / 1000.0 }) catch "";
                     self.say(true, t, now);
@@ -290,17 +349,34 @@ const App = struct {
     fn move(self: *App, dx: i32, dy: i32) void {
         switch (self.tab) {
             .agents => {
+                self.refreshOrder();
                 const n = self.order.items.len;
                 if (n == 0) return;
                 self.sel_agent = step(self.sel_agent, dy, n);
                 self.rememberAgent();
             },
             .skills => {
+                self.refreshVisible();
                 const n = self.visible.items.len;
                 if (n > 0) self.sel_skill = step(self.sel_skill, dy, n);
                 if (self.inv.n > 0) self.sel_target = step(self.sel_target, dx, self.inv.n);
             },
             .stats => {},
+            .machines => {
+                if (self.machine_remove) return;
+                if (self.machine_form) |*form| {
+                    form.field = step(form.field, dy, 4);
+                    return;
+                }
+                if (dx != 0) {
+                    self.machine_scroll = if (dx < 0) self.machine_scroll -| 1 else self.machine_scroll + 1;
+                    return;
+                }
+                if (dy != 0) {
+                    self.machine_sel = step(self.machine_sel, dy, self.profiles().len + 1);
+                    self.machine_scroll = 0;
+                }
+            },
         }
     }
 
@@ -330,7 +406,9 @@ const App = struct {
     }
 
     fn focusAgent(self: *App, now: i64) void {
-        if (self.tab != .agents or self.order.items.len == 0) return;
+        if (self.tab != .agents) return;
+        self.refreshOrder();
+        if (self.order.items.len == 0) return;
         const a = &self.hub.agents.items[self.order.items[@min(self.sel_agent, self.order.items.len - 1)]];
         if (!a.alive) return self.say(false, "bu ajan kapandı", now);
         if (self.hub.focus(a.pane_id)) {
@@ -342,7 +420,9 @@ const App = struct {
     const Action = enum { toggle, copy };
 
     fn skillAction(self: *App, action: Action, now: i64) void {
-        if (self.tab != .skills or self.visible.items.len == 0 or self.inv.n == 0) return;
+        if (self.tab != .skills) return;
+        self.refreshVisible();
+        if (self.visible.items.len == 0 or self.inv.n == 0) return;
         const si = self.visible.items[@min(self.sel_skill, self.visible.items.len - 1)];
         const name = self.gpa.dupe(u8, self.inv.skills.items[si].name) catch return;
         defer self.gpa.free(name);
@@ -352,7 +432,7 @@ const App = struct {
             .toggle => self.inv.toggle(si, self.sel_target, &buf),
             .copy => self.inv.copyTo(si, self.sel_target, &buf),
         };
-        self.inv.scan() catch {};
+        self.inv.scan(.full) catch {};
         const us = sys.nowUs() - t0;
         var buf2: [640]u8 = undefined;
         const text = if (r.ok)
@@ -361,14 +441,236 @@ const App = struct {
             r.msg;
         self.say(r.ok, text, now);
         // Seçimi aynı skill üzerinde tut.
-        self.rebuildVisible();
+        self.refreshVisible();
         for (self.visible.items, 0..) |vi, k| {
             if (std.mem.eql(u8, self.inv.skills.items[vi].name, name)) self.sel_skill = k;
         }
     }
 
     // ------------------------------------------------------------ çizim
-    fn rebuildOrder(self: *App) void {
+    fn profiles(self: *const App) []machines.Profile {
+        return if (self.machine_list) |list| list.profiles else &.{};
+    }
+
+    fn selectedMachine(self: *const App) ?machines.Profile {
+        if (self.machine_sel == 0 or self.machine_sel > self.profiles().len) return null;
+        return self.profiles()[self.machine_sel - 1];
+    }
+
+    fn startMachine(self: *App, action: machines.Action, name: []const u8, target: []const u8, jumps: []const u8, via: bool, now: i64) void {
+        if (self.hub.backend != .core) return self.say(false, "Makineler için Herdr Core gerekli", now);
+        if (self.machine_job != null) return self.say(false, "Bir makine işlemi sürüyor", now);
+        if (action == .compare) self.inv.scan(.full) catch return self.say(false, "Yerel skill envanteri okunamadı", now);
+        self.machine_job = machines.Job.start(self.io, self.hub.sock_path, action, name, target, jumps, via) catch {
+            self.say(false, "Makine işlemi başlatılamadı", now);
+            return;
+        };
+        if (action == .probe or action == .compare) {
+            self.clearMachineDetail();
+            self.machine_scroll = 0;
+        }
+    }
+
+    fn clearMachineDetail(self: *App) void {
+        if (self.machine_detail) |detail| detail.free();
+        self.machine_detail = null;
+        self.comparison_revision = null;
+        self.comparison_rows = &.{};
+        _ = self.comparison_arena.reset(.free_all);
+    }
+
+    fn tickMachines(self: *App, now: i64) bool {
+        var dirty = false;
+        if (self.machine_list_job) |job| {
+            if (job.done.load(.acquire)) {
+                self.machine_list_job = null;
+                self.hub.requests += job.requests;
+                if (self.updateMachines(job) and self.tab == .machines) dirty = true;
+            }
+        }
+        if (self.machine_job) |job| {
+            if (job.done.load(.acquire)) {
+                self.machine_job = null;
+                self.hub.requests += job.requests;
+                self.subprocesses += job.subprocesses;
+                self.finishMachine(job, now);
+                dirty = true;
+            }
+        }
+        if ((self.tab == .machines or self.machine_list != null) and self.hub.backend == .core and
+            self.machine_list_job == null and now >= self.machine_refresh)
+        {
+            self.machine_refresh = now + 3000;
+            self.machine_list_job = machines.Job.start(self.io, self.hub.sock_path, .list, "", "", "", false) catch null;
+        }
+        return dirty;
+    }
+
+    fn updateMachines(self: *App, job: *machines.Job) bool {
+        if (job.problem.len > 0) {
+            const changed = !self.machine_stale;
+            self.machine_stale = true;
+            job.free();
+            return changed;
+        }
+        if (!self.machine_stale and self.machine_list != null and sameProfiles(self.profiles(), job.profiles)) {
+            job.free();
+            return false;
+        }
+        const selected = self.selectedMachine();
+        var index: ?usize = null;
+        const epoch_ms = sys.unixSec() * 1000;
+        for (job.profiles, 1..) |*p, i| {
+            for (self.profiles()) |old| {
+                if (!sameMachine(p.*, old)) continue;
+                p.health = old.health;
+                if (p.why.len == 0) p.last_failure = job.arena.allocator().dupe(u8, old.last_failure) catch "";
+                break;
+            }
+            p.health.observe(p.*, epoch_ms);
+            if (p.why.len > 0) p.last_failure = p.why;
+            if (selected) |previous| {
+                if (sameMachine(p.*, previous)) index = i;
+            }
+        }
+        if (index == null) self.machine_remove = false;
+        self.machine_sel = index orelse @min(self.machine_sel, job.profiles.len);
+        if (self.machine_list) |old| old.free();
+        self.machine_list = job;
+        self.machine_stale = false;
+        return true;
+    }
+
+    fn sameProfiles(previous: []const machines.Profile, current: []const machines.Profile) bool {
+        if (previous.len != current.len) return false;
+        for (previous, current) |a, b| {
+            if (!sameMachine(a, b) or a.state != b.state or a.since_ms != b.since_ms or a.via != b.via or
+                !std.mem.eql(u8, a.target, b.target) or !std.mem.eql(u8, a.why, b.why)) return false;
+        }
+        return true;
+    }
+
+    fn sameMachine(a: machines.Profile, b: machines.Profile) bool {
+        return std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.id, b.id);
+    }
+
+    fn finishMachine(self: *App, job: *machines.Job, now: i64) void {
+        if (job.problem.len > 0) {
+            self.say(false, job.problem, now);
+            job.free();
+            return;
+        }
+        switch (job.action) {
+            .probe, .compare => {
+                self.machine_detail = job;
+                return;
+            },
+            .add => {
+                if (self.machine_form) |*form| form.arena.deinit();
+                self.machine_form = null;
+                self.say(true, "Makine eklendi", now);
+            },
+            .connect => self.say(true, "Bağlantı durumu yenileniyor", now),
+            .remove => {
+                self.clearMachineDetail();
+                self.say(true, "Makine kaldırıldı", now);
+            },
+            .open => {
+                var buf: [256]u8 = undefined;
+                const formatted = if (job.attached)
+                    std.fmt.bufPrint(&buf, "Uzak terminal açıldı · {s}", .{job.address})
+                else
+                    std.fmt.bufPrint(&buf, "Uzak terminal hazır · hc attach {s}", .{job.address});
+                self.say(true, formatted catch "Uzak terminal hazır", now);
+            },
+            .list => unreachable,
+        }
+        self.machine_refresh = 0;
+        job.free();
+    }
+
+    fn machineKey(self: *App, input: u8, now: i64) bool {
+        if (self.machine_form) |*form| {
+            switch (input) {
+                3 => self.running = false,
+                0x1b => {
+                    if (self.machine_job) |job| {
+                        if (job.action == .probe) job.cancel.store(true, .release);
+                        if (job.action == .add) return true;
+                    }
+                    form.arena.deinit();
+                    self.machine_form = null;
+                },
+                '\r', '\n' => {
+                    if (form.field == 3) {
+                        const name = form.fields[0].items;
+                        const target = form.fields[1].items;
+                        const jumps = form.fields[2].items;
+                        if (!machines.validName(name)) {
+                            self.say(false, "Geçerli bir makine adı girin", now);
+                            form.field = 0;
+                        } else {
+                            self.startMachine(.add, name, target, jumps, false, now);
+                        }
+                    } else form.field += 1;
+                },
+                '\t' => if (form.suggest()) |suffix| {
+                    form.fields[form.field].appendSlice(form.arena.allocator(), suffix) catch {};
+                } else {
+                    form.field = (form.field + 1) % 4;
+                },
+                127, 8 => if (form.field < 3) {
+                    _ = form.fields[form.field].pop();
+                },
+                else => if (form.field == 3 and input == 't') {
+                    self.startMachine(.probe, form.fields[0].items, form.fields[1].items, form.fields[2].items, false, now);
+                } else if (form.field < 3 and input >= 32 and input < 127 and form.fields[form.field].items.len < 2048) {
+                    form.fields[form.field].append(form.arena.allocator(), input) catch {};
+                },
+            }
+            return true;
+        }
+        if (self.machine_remove) {
+            self.machine_remove = false;
+            if (input == 'y' or input == '\r' or input == '\n') {
+                if (self.selectedMachine()) |m| self.startMachine(.remove, m.name, "", "", false, now);
+            } else if (input == 3) self.running = false;
+            return true;
+        }
+        switch (input) {
+            'a' => if (self.hub.backend == .core) {
+                self.clearMachineDetail();
+                self.machine_form = .init(self.gpa, self.inv.home);
+            } else self.say(false, "Makineler için Herdr Core gerekli", now),
+            'r' => self.machine_refresh = 0,
+            't', 'l', 's', '\r', '\n' => if (self.selectedMachine()) |m| {
+                const action: machines.Action = switch (input) {
+                    't' => .probe,
+                    'l' => .connect,
+                    's' => .compare,
+                    else => .open,
+                };
+                if ((action == .compare or action == .open) and (self.machine_stale or m.state != .connected)) {
+                    self.say(false, "Önce makine bağlantısını kurun", now);
+                } else self.startMachine(action, m.name, m.target, "", m.via, now);
+            },
+            'x' => if (self.selectedMachine() != null and self.machine_job == null) {
+                self.machine_remove = true;
+            },
+            0x1b => {
+                if (self.machine_job) |job| {
+                    if (job.action == .probe) job.cancel.store(true, .release);
+                }
+                self.clearMachineDetail();
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    fn refreshOrder(self: *App) void {
+        if (!self.agent_order_dirty) return;
+        self.agent_order_dirty = false;
         self.order.clearRetainingCapacity();
         for (self.hub.agents.items, 0..) |_, i| self.order.append(self.gpa, i) catch {};
         const agents = self.hub.agents.items;
@@ -384,9 +686,17 @@ const App = struct {
                 return std.mem.order(u8, a.pane_id, b.pane_id) == .lt;
             }
         }.lt);
+        self.followAgent();
     }
 
-    fn rebuildVisible(self: *App) void {
+    fn clearFilter(self: *App) void {
+        self.filter.clearRetainingCapacity();
+        self.visible_revision = null;
+    }
+
+    fn refreshVisible(self: *App) void {
+        if (self.visible_revision == self.inv.scans) return;
+        self.visible_revision = self.inv.scans;
         self.visible.clearRetainingCapacity();
         for (self.inv.skills.items, 0..) |sk, i| {
             if (self.filter.items.len > 0 and std.ascii.indexOfIgnoreCase(sk.name, self.filter.items) == null and
@@ -400,9 +710,6 @@ const App = struct {
         const u = &self.ui;
         u.w = size.w;
         u.h = size.h;
-        self.rebuildOrder();
-        self.followAgent();
-        self.rebuildVisible();
         u.begin();
 
         // Başlık
@@ -416,7 +723,7 @@ const App = struct {
                 std.fmt.bufPrint(&rbuf, "● {s} · {d} ajan ", .{ self.hub.backend.label(), live }) catch "")
         else
             std.fmt.bufPrint(&rbuf, "○ {s} bağlı değil ", .{self.hub.backend.label()}) catch "";
-        const subtitle = "  herdr için ajan ve skill paneli";
+        const subtitle = "  herdr için ajan, skill ve makine paneli";
         if (9 + displayWidth(subtitle) + displayWidth(right) + 2 <= u.w) u.s(DIM, subtitle);
         u.col(u.w -| displayWidth(right));
         u.s(if (self.hub.connected) GREEN else DIM, right);
@@ -428,9 +735,10 @@ const App = struct {
             .{ .t = .agents, .name = " 1 Ajanlar " },
             .{ .t = .skills, .name = " 2 Skiller " },
             .{ .t = .stats, .name = " 3 İstatistik " },
+            .{ .t = .machines, .name = " 4 Makineler " },
         };
         for (tabs) |t| {
-            u.s(if (self.tab == t.t) TAB_ON else DIM, t.name);
+            u.s(if (self.tab == t.t) TAB_ON else DIM, if (u.w < 49 and t.t == .stats) " 3 İstat. " else t.name);
             u.s("", " ");
         }
         u.nl();
@@ -441,6 +749,7 @@ const App = struct {
             .agents => self.drawAgents(now, body_h),
             .skills => self.drawSkills(body_h),
             .stats => self.drawStats(now, body_h),
+            .machines => self.drawMachines(body_h),
         }
         while (u.y < u.h -| 2) u.nl();
 
@@ -448,7 +757,7 @@ const App = struct {
         u.rule();
         if (self.msg.len > 0 and now < self.msg_until) {
             u.s(if (self.msg_ok) GREEN else RED, if (self.msg_ok) " ✓ " else " ✗ ");
-            u.s(TEXT, self.msg);
+            u.safe(TEXT, self.msg);
         } else if (self.filtering) {
             u.s(AMBER, " ara: ");
             u.s(TEXT, self.filter.items);
@@ -456,9 +765,15 @@ const App = struct {
             u.s(DIM, "   ⏎ bitir  esc temizle");
         } else {
             const keys: []const u8 = switch (self.tab) {
-                .agents => " ↑↓ seç   ⏎ ajana git   tab/1-3 sekme   q çık",
+                .agents => " ↑↓ seç   ⏎ ajana git   tab/1-4 sekme   q çık",
                 .skills => " ↑↓←→ seç   boşluk aç/kapat   c kopyala   / ara   r tara   q çık",
-                .stats => " tab/1-3 sekme   q çık",
+                .stats => " tab/1-4 sekme   q çık",
+                .machines => if (self.machine_form != null)
+                    " ↑↓ alan   Tab tamamla   ⏎ ilerle/kaydet   Esc iptal"
+                else if (self.machine_remove)
+                    " ⏎/y onayla   Esc iptal"
+                else
+                    " a ekle  t sına  l bağlan  ⏎ terminal  s skill  x kaldır  r yenile",
             };
             u.s(DIM, keys);
         }
@@ -467,7 +782,245 @@ const App = struct {
         if (self.first_frame_us == 0) self.first_frame_us = sys.nowUs() - self.started_us;
     }
 
+    fn drawMachines(self: *App, body_h: usize) void {
+        const u = &self.ui;
+        const bottom = u.y + body_h;
+        if (self.hub.backend != .core) {
+            u.s(YELLOW, "  Bu sekme Herdr Core bağlantısı gerektirir.");
+            u.nl();
+            return;
+        }
+        if (self.machine_job) |job| {
+            u.s(AMBER, switch (job.action) {
+                .probe => "  SSH halkaları sınanıyor · Esc iptal",
+                .compare => "  Uzak skill envanteri okunuyor",
+                else => "  Herdr Core yanıtı bekleniyor",
+            });
+            u.nl();
+        }
+        if (self.machine_form) |*form| {
+            self.drawMachineForm(form, bottom);
+            return;
+        }
+        if (self.machine_remove) {
+            const p = self.selectedMachine() orelse return;
+            u.s(YELLOW, "  Kaldırılsın mı? ");
+            u.safe(BOLD ++ TEXT, p.name);
+            u.nl();
+            u.s(DIM, "  Uzak terminaller çalışmaya devam eder.");
+            u.nl();
+            return;
+        }
+        if (self.machine_stale) {
+            u.s(YELLOW, "  Durum okunamadı · son alınan liste");
+            u.nl();
+        }
+
+        const items = self.profiles();
+        const width = u.w;
+        const wide = width >= 67;
+        const name_w = @min(21, @max(15, width / 4));
+        const chain_w = if (wide) width - name_w - 22 else 0;
+        u.s(DIM, "  ");
+        u.cell(DIM, "MAKİNE", name_w);
+        if (wide) u.cell(DIM, "ZİNCİR", chain_w);
+        u.cell(DIM, "DURUM", 16);
+        u.s(DIM, "AJAN");
+        u.nl();
+
+        const shown = @max(1, (bottom -| u.y) / 3);
+        const first = self.machine_sel + 1 -| shown;
+        for (first..@min(items.len + 1, first + shown)) |i| {
+            const selected = i == self.machine_sel;
+            const p = if (i == 0) null else items[i - 1];
+            u.bg = if (selected) SEL_BG else "";
+            u.s(AMBER, if (selected) "▌ " else "  ");
+            u.safe(BOLD ++ TEXT, clip(if (p) |m| m.name else "bu bilgisayar", name_w - 1));
+            u.col(2 + name_w);
+            if (wide) {
+                if (p) |m| self.drawChain(m, chain_w - 1);
+                u.col(2 + name_w + chain_w);
+            }
+            const st: machines.State = if (p) |m| m.state else if (self.hub.connected) .connected else .unknown;
+            u.cell(machineColor(st), st.label(), 16);
+            if (st == .connected) {
+                u.p(TEXT, "{d}", .{self.machineAgentCount(if (p) |m| m.name else null)});
+            } else u.s(DIM, "–");
+            u.nl();
+            u.bg = "";
+        }
+        if (self.selectedMachine()) |p| {
+            u.nl();
+            if (u.y >= bottom) return;
+            u.s(AMBER ++ BOLD, "  ");
+            u.safe(AMBER ++ BOLD, p.name);
+            u.s(DIM, "  ");
+            self.drawChain(p, width -| u.x);
+            u.nl();
+            if (self.machine_detail) |detail| {
+                if (std.mem.eql(u8, detail.name, p.name)) {
+                    if (detail.action == .probe) {
+                        self.drawHops(detail.hops, bottom);
+                        return;
+                    }
+                    if (detail.action == .compare) {
+                        self.drawComparison(detail.remote, bottom);
+                        return;
+                    }
+                }
+            }
+            if (u.y >= bottom) return;
+            var buf: [64]u8 = undefined;
+            const now = sys.unixSec() * 1000;
+            const point = p.health.points[p.health.len - 1];
+            u.p(machineColor(p.state), "  {s} · {s}", .{ p.state.label(), fmtDur(&buf, now -| point.time_ms) });
+            u.p(DIM, "   bu oturumda {d} kopma", .{p.health.disconnects});
+            u.nl();
+            if (u.y < bottom and p.last_failure.len > 0) {
+                u.s(DIM, if (p.why.len > 0) "  Neden " else "  Son neden ");
+                u.safe(YELLOW, p.last_failure);
+                u.nl();
+            }
+            if (u.y < bottom) {
+                u.s(DIM, "  Bağlantı geçmişi ");
+                for (p.health.points[0..p.health.len]) |event| {
+                    u.s(machineColor(event.state), switch (event.state) {
+                        .connected => "● ",
+                        .connecting => "◐ ",
+                        else => "○ ",
+                    });
+                }
+                u.nl();
+            }
+        } else if (items.len == 0 and u.y < bottom) {
+            u.s(DIM, "  a ile uzak makine veya SSH zinciri ekleyin.");
+            u.nl();
+        }
+    }
+
+    fn machineColor(state: machines.State) []const u8 {
+        return switch (state) {
+            .connected => GREEN,
+            .connecting, .needs_login => YELLOW,
+            .offline => RED,
+            .unknown => DIM,
+        };
+    }
+
+    fn machineAgentCount(self: *const App, name: ?[]const u8) usize {
+        var count: usize = 0;
+        for (self.hub.agents.items) |a| {
+            if (!a.alive) continue;
+            const machine = machines.machineOf(a.pane_id);
+            if (name) |n| {
+                if (std.mem.eql(u8, machine orelse continue, n)) count += 1;
+            } else if (machine == null) count += 1;
+        }
+        return count;
+    }
+
+    fn drawChain(self: *App, profile: machines.Profile, cols: usize) void {
+        const u = &self.ui;
+        if (profile.chain) |chain| {
+            const end = u.x + cols;
+            u.s(DIM, clip("sen", cols));
+            for (chain.hops[0..chain.len]) |host| {
+                u.s(DIM, clip(" → ", end -| u.x));
+                u.s(TEXT, clip(host, end -| u.x));
+            }
+        } else u.safe(DIM, clip(profile.target, cols));
+    }
+
+    fn drawMachineForm(self: *App, form: *MachineForm, bottom: usize) void {
+        const u = &self.ui;
+        u.s(AMBER ++ BOLD, "  SSH ZİNCİRİ EKLE");
+        u.nl();
+        for ([_][]const u8{ "Makine adı", "Hedef", "Atlamalar (, ile)" }, form.fields, 0..) |label, field, i| {
+            if (u.y >= bottom) return;
+            const active = form.field == i;
+            u.s(AMBER, if (active) "▌ " else "  ");
+            u.cell(if (active) BOLD ++ TEXT else DIM, label, 19);
+            u.safe(TEXT, field.items);
+            if (active) {
+                if (form.suggest()) |suffix| u.s(DIM, suffix);
+                u.s(AMBER, "▏");
+            }
+            u.nl();
+        }
+        if (u.y >= bottom) return;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (machines.Chain.parse(form.fields[2].items, form.fields[1].items)) |chain| {
+            if (chain.command(a)) |command| {
+                u.s(DIM, "  ");
+                u.s(TEXT, command);
+                u.nl();
+            } else |_| {}
+        } else |_| {}
+        if (form.field == 3 and u.y < bottom) {
+            u.s(AMBER, "▌ t halkaları sına   ⏎ kaydet");
+            u.nl();
+            if (self.machine_detail) |detail| {
+                if (detail.action == .probe and std.mem.eql(u8, detail.target, form.fields[1].items) and
+                    std.mem.eql(u8, detail.jumps, form.fields[2].items))
+                    self.drawHops(detail.hops, bottom);
+            }
+        }
+    }
+
+    fn drawHops(self: *App, hops: []const machines.Hop, bottom: usize) void {
+        const u = &self.ui;
+        const rows = bottom -| u.y;
+        // Dar pencerede son satırı, yani ilk başarısız halkayı görünür tut.
+        const first = hops.len -| rows;
+        for (hops[first..]) |hop| {
+            const ok = hop.problem.len == 0;
+            u.p(if (ok) GREEN else RED, "  {s} {s} → {s} · {d} ms", .{ if (ok) "✓" else "✗", hop.from, hop.to, hop.ms });
+            if (!ok) {
+                u.s(RED, " · ");
+                u.safe(RED, hop.problem);
+            }
+            u.nl();
+        }
+    }
+
+    fn drawComparison(self: *App, remote: []const machines.RemoteSkill, bottom: usize) void {
+        const u = &self.ui;
+        if (self.comparison_revision != self.inv.scans) {
+            _ = self.comparison_arena.reset(.retain_capacity);
+            self.comparison_rows = machines.compare(self.comparison_arena.allocator(), &self.inv, remote) catch {
+                u.s(RED, "  Skill karşılaştırması tamamlanamadı");
+                u.nl();
+                return;
+            };
+            self.comparison_revision = self.inv.scans;
+        }
+        const diffs = self.comparison_rows;
+        u.p(if (diffs.len == 0) GREEN else AMBER, "  Skill karşılaştırması · {d} fark", .{diffs.len});
+        u.nl();
+        if (diffs.len == 0 or u.y >= bottom) return;
+        const rows = bottom -| (u.y + 1);
+        if (rows == 0) return;
+        self.machine_scroll = @min(self.machine_scroll, diffs.len -| rows);
+        const first = self.machine_scroll;
+        u.p(DIM, "  {d}–{d}/{d} · ←→ kaydır", .{ first + 1, @min(first + rows, diffs.len), diffs.len });
+        u.nl();
+        for (diffs[first..]) |d| {
+            if (u.y >= bottom) break;
+            const label, const color = switch (d.kind) {
+                .local => .{ "yerelde", BLUE },
+                .remote => .{ "uzakta", GREEN },
+                .changed => .{ "içerik farklı", YELLOW },
+            };
+            u.p(color, "  {s} · {s}/", .{ label, d.agent });
+            u.safe(TEXT, d.name);
+            u.nl();
+        }
+    }
+
     fn drawAgents(self: *App, now: i64, body_h: usize) void {
+        self.refreshOrder();
         const u = &self.ui;
         var counts = [_]usize{0} ** 5;
         for (self.hub.agents.items) |a| {
@@ -505,7 +1058,10 @@ const App = struct {
 
         // Sütunlar: dar bölmelerde önce az önemli olanlar düşer.
         const name_w = std.math.clamp(u.w / 5, 14, 22);
-        const c_status = 2 + name_w;
+        const has_machine_col = self.hub.backend == .core and u.w >= 52;
+        const machine_w: usize = if (has_machine_col) @min(18, u.w / 5) else 0;
+        const c_machine = 2 + name_w;
+        const c_status = c_machine + machine_w;
         const Col = enum { now, work, wait, cnt, avg, tl };
         const widths = [_]usize{ 10, 10, 10, 6, 10, 12 };
         var on = [_]bool{false} ** 6;
@@ -532,6 +1088,10 @@ const App = struct {
         const titles = [_][]const u8{ "ŞU AN", "ÇALIŞTI", "BEKLEDİ", "ONAY", "ORT.ONAY", "" };
         u.col(2);
         u.s(DIM, "AJAN");
+        if (has_machine_col) {
+            u.col(c_machine);
+            u.s(DIM, "MAKİNE");
+        }
         u.col(c_status);
         u.s(DIM, "DURUM");
         for ([_]Col{ .now, .work, .wait, .cnt, .avg }) |cl| {
@@ -557,11 +1117,21 @@ const App = struct {
             u.bg = if (selected) SEL_BG else "";
             const fade = !a.alive;
             u.s(AMBER, if (selected) "▌ " else "  ");
-            const nm = clip(a.displayName(), name_w -| 2);
-            u.s(if (fade) DIM else BOLD ++ TEXT, nm);
-            if (displayWidth(nm) + 1 + displayWidth(a.pane_id) < name_w) {
+            const machine = machines.machineOf(a.pane_id);
+            const narrow_tag = if (!has_machine_col) machine orelse "" else "";
+            const tag_w = @min(displayWidth(narrow_tag), name_w / 2);
+            const nm = clip(a.displayName(), name_w -| 2 -| (if (tag_w > 0) tag_w + 1 else 0));
+            u.safe(if (fade) DIM else BOLD ++ TEXT, nm);
+            if (tag_w > 0) {
                 u.s("", " ");
-                u.s(DIM, a.pane_id);
+                u.safe(PURPLE, clip(narrow_tag, tag_w));
+            } else if (displayWidth(nm) + 1 + displayWidth(a.pane_id) < name_w) {
+                u.s("", " ");
+                u.safe(DIM, a.pane_id);
+            }
+            if (has_machine_col) {
+                u.col(c_machine);
+                u.safe(if (machine != null) PURPLE else DIM, clip(machine orelse "yerel", machine_w - 1));
             }
             u.col(c_status);
             if (fade) {
@@ -614,8 +1184,10 @@ const App = struct {
                 blocked_any = true;
             }
             u.s(RED, "  ⚠ ");
-            u.s(TEXT, a.displayName());
-            u.p(DIM, " ({s}) ", .{a.pane_id});
+            u.safe(TEXT, a.displayName());
+            u.s(DIM, " (");
+            u.safe(DIM, a.pane_id);
+            u.s(DIM, ") ");
             u.p(RED, "{s} süredir onay bekliyor", .{fmtDur(&buf, now - a.since_ms)});
             if (u.w >= 90) u.s(DIM, "  · seçip ⏎ ile git");
             u.nl();
@@ -629,6 +1201,7 @@ const App = struct {
     }
 
     fn drawSkills(self: *App, body_h: usize) void {
+        self.refreshVisible();
         const u = &self.ui;
         const inv = &self.inv;
         u.s("", " ");
@@ -678,7 +1251,8 @@ const App = struct {
             const selected = row == sel;
             u.bg = if (selected) SEL_BG else "";
             u.s(AMBER, if (selected) "▌ " else "  ");
-            u.cell(if (selected) BOLD ++ TEXT else TEXT, sk.name, name_w - 1);
+            u.safe(if (selected) BOLD ++ TEXT else TEXT, clip(sk.name, name_w - 1));
+            u.col(2 + name_w - 1);
             u.s("", " ");
             const differs = sk.differs(inv.n);
             for (inv.targets[0..inv.n], 0..) |_, ti| {
@@ -702,7 +1276,7 @@ const App = struct {
                 u.spaces(pad);
             }
             u.s(DIM, " ");
-            u.s(DIM, sk.desc);
+            u.safe(DIM, sk.desc);
             u.nl();
         }
         u.bg = "";
@@ -715,7 +1289,7 @@ const App = struct {
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
         u.s(AMBER ++ BOLD, "  ");
-        u.s(AMBER ++ BOLD, sk.name);
+        u.safe(AMBER ++ BOLD, sk.name);
         u.s(DIM, " → ");
         u.s(TEXT, t.label);
         u.s(DIM, "  ");
@@ -850,7 +1424,7 @@ const App = struct {
         u.s(DIM, "   işlemci ");
         u.p(GREEN ++ BOLD, "{d:.0} ms", .{@as(f64, @floatFromInt(us.cpu_us)) / 1000.0});
         u.s(DIM, "   alt süreç ");
-        u.s(GREEN ++ BOLD, "0");
+        u.p(GREEN ++ BOLD, "{d}", .{self.subprocesses});
         u.nl();
         u.s("", "    ");
         u.s(DIM, "skill taraması ");
@@ -862,7 +1436,7 @@ const App = struct {
         u.s(DIM, "   çizilen kare ");
         u.p(TEXT, "{d}", .{self.frames});
         u.nl();
-        u.s(DIM, "    Kovan herdr'yi yoklamaz: olaylara abone olur, yalnızca bir şey değişince çizer.");
+        u.s(DIM, "    Ajanlar olaylardan, makine durumu Herdr Core soketinden güncellenir.");
     }
 };
 
@@ -879,7 +1453,7 @@ fn stateDir(gpa: std.mem.Allocator, home: []const u8) ![]u8 {
 }
 
 const usage_text =
-    \\kovan · herdr için hızlı ajan ve skill paneli
+    \\kovan · herdr için ajan, skill ve makine paneli
     \\
     \\Kullanım:
     \\  kovan               terminal arayüzünü açar
@@ -936,8 +1510,16 @@ pub fn main(init: std.process.Init) !void {
         .hub = .{ .gpa = gpa, .sock_path = sock, .backend = backend },
         .inv = try skills.Inventory.init(gpa, home, state),
         .started_us = started,
+        .io = init.io,
+        .comparison_arena = .init(gpa),
     };
     defer {
+        if (app.machine_form) |*form| form.arena.deinit();
+        if (app.machine_job) |job| job.free();
+        if (app.machine_list_job) |job| job.free();
+        if (app.machine_list) |job| job.free();
+        if (app.machine_detail) |job| job.free();
+        app.comparison_arena.deinit();
         app.hub.deinit();
         app.inv.deinit();
         app.ui.out.deinit(gpa);
@@ -955,7 +1537,7 @@ pub fn main(init: std.process.Init) !void {
     app.hub.logMarker("start");
     defer app.hub.logMarker("stop");
 
-    try app.inv.scan();
+    try app.inv.scan(.full);
     app.hub.ensure(sys.nowMs());
 
     if (!sys.isTty(0) or !sys.isTty(1)) {
@@ -975,12 +1557,22 @@ pub fn main(init: std.process.Init) !void {
     var last_sec: i64 = -1;
     while (app.running) {
         const now = sys.nowMs();
+        const was_connected = app.hub.connected;
         app.hub.ensure(now);
+        if (app.hub.connected != was_connected) {
+            dirty = true;
+            app.agent_order_dirty = true;
+        }
+        if (app.hub.hasBufferedEvent() and app.hub.pump(now, false)) {
+            dirty = true;
+            app.agent_order_dirty = true;
+        }
+        if (app.tickMachines(now)) dirty = true;
         if (now - app.last_inv_check >= 1000) {
             app.last_inv_check = now;
             if (app.inv.changed()) {
-                app.inv.scan() catch {};
-                dirty = true;
+                app.inv.scan(.full) catch {};
+                if (app.tab != .agents) dirty = true;
             }
         }
         const sec = @divTrunc(now, 1000);
@@ -990,8 +1582,15 @@ pub fn main(init: std.process.Init) !void {
             last_size = size;
             dirty = true;
         }
-        // Süreler saniyede bir değişir; yalnızca canlı ajan varken her saniye çiz.
-        if (sec != last_sec and (app.hub.liveCount() > 0 or app.tab == .stats or (app.msg.len > 0 and now >= app.msg_until))) dirty = true;
+        // Süre gösteren ekranlar saniyede bir güncellenir.
+        const duration_visible = switch (app.tab) {
+            .agents => app.hub.liveCount() > 0,
+            .stats => true,
+            .skills => false,
+            .machines => app.selectedMachine() != null and app.machine_detail == null and
+                app.machine_form == null and !app.machine_remove,
+        };
+        if ((sec != last_sec and duration_visible) or (app.msg.len > 0 and now >= app.msg_until)) dirty = true;
         if (dirty) {
             app.hub.tick(now);
             app.draw(now);
@@ -1005,7 +1604,7 @@ pub fn main(init: std.process.Init) !void {
             .{ .fd = app.hub.fd() orelse -1, .events = c.POLL.IN, .revents = 0 },
         };
         const nfds: c.nfds_t = if (app.hub.fd() != null) 2 else 1;
-        const wait: i32 = @intCast(1000 - @mod(sys.nowMs(), 1000) + 1);
+        const wait: i32 = if (app.machine_job != null or app.machine_list_job != null) 100 else @intCast(1000 - @mod(sys.nowMs(), 1000) + 1);
         _ = c.poll(&fds, nfds, wait);
         const t = sys.nowMs();
         if (fds[0].revents & c.POLL.IN != 0) {
@@ -1016,15 +1615,19 @@ pub fn main(init: std.process.Init) !void {
                 dirty = true;
             }
         }
-        if (nfds == 2 and fds[1].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
-            if (app.hub.pump(t)) dirty = true;
+        if (!app.running or fds[0].revents & (c.POLL.HUP | c.POLL.ERR | c.POLL.NVAL) != 0) break;
+        if (nfds == 2 and fds[1].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0) {
+            if (app.hub.pump(t, true)) {
+                dirty = true;
+                app.agent_order_dirty = true;
+            }
         }
     }
 }
 
 fn printStatus(app: *App, as_json: bool, started: i64) !void {
     const gpa = app.gpa;
-    try app.inv.scan();
+    try app.inv.scan(.summary);
     const now = sys.nowMs();
     app.hub.resync(now) catch {};
     var out: std.ArrayList(u8) = .empty;
@@ -1039,7 +1642,13 @@ fn printStatus(app: *App, as_json: bool, started: i64) !void {
             if (!a.alive) continue;
             if (!first) try out.append(gpa, ',');
             first = false;
-            try out.print(gpa, "{{\"pane_id\":\"{s}\",\"agent\":\"{s}\",\"status\":\"{s}\"}}", .{ a.pane_id, a.kind, @tagName(a.status) });
+            const agent_json = try std.json.Stringify.valueAlloc(gpa, .{
+                .pane_id = a.pane_id,
+                .agent = a.kind,
+                .status = a.status,
+            }, .{});
+            defer gpa.free(agent_json);
+            try out.appendSlice(gpa, agent_json);
         }
         try out.appendSlice(gpa, "],\"skills\":{");
         for (app.inv.targets[0..app.inv.n], 0..) |t, i| {
@@ -1072,4 +1681,5 @@ fn printStatus(app: *App, as_json: bool, started: i64) !void {
 test {
     _ = herdr;
     _ = skills;
+    _ = machines;
 }

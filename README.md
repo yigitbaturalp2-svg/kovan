@@ -2,12 +2,10 @@
 
 # ⬢ Kovan
 
-**herdr için ajan ve skill paneli.** Hangi ajan çalışıyor, hangisi onay bekliyor, hangi skill hangi ajanda: hepsi tek ekranda, terminalde.
+**herdr için ajan, skill ve makine paneli.** Ajan durumlarını izle, skill’leri yönet ve Herdr Core üzerinden uzak makinelere bağlan.
 
 [![test](https://github.com/yigitbaturalp2-svg/kovan/actions/workflows/test.yml/badge.svg)](https://github.com/yigitbaturalp2-svg/kovan/actions/workflows/test.yml)
 ![Zig 0.16](https://img.shields.io/badge/Zig-0.16-f7a41d)
-![boyut](https://img.shields.io/badge/ikili-~650%20KB-2ea44f)
-![alt süreç](https://img.shields.io/badge/alt%20s%C3%BCre%C3%A7-0-2ea44f)
 ![platform](https://img.shields.io/badge/macOS%20%7C%20Linux-arm64%20%7C%20x86__64-555)
 
 <img src="belgeler/kovan.gif" alt="Kovan: Ajanlar, Skiller ve İstatistik sekmeleri" width="900">
@@ -18,9 +16,10 @@
 
 | Sekme | Gösterdiği |
 |---|---|
-| **1 Ajanlar** | Her ajanın durumu (çalışıyor / onay bekliyor / bitti / boşta), bu durumda ne kadardır olduğu, toplam çalışma ve bekleme süresi, kaç kez onay istediği, ortalama bekleme süresi ve son 10 dakikanın çizelgesi. Enter ile o ajanın bölmesine geçersin. |
+| **1 Ajanlar** | Her ajanın makinesi ve durumu (çalışıyor / onay bekliyor / bitti / boşta), bu durumda ne kadardır olduğu, toplam çalışma ve bekleme süresi, kaç kez onay istediği, ortalama bekleme süresi ve son 10 dakikanın çizelgesi. Enter ile o ajanın bölmesine geçersin. |
 | **2 Skiller** | Skill × ajan tablosu: `●` etkin, `◆` ajanlar arasında içeriği farklı, `○` kapalı, `·` yok. **Boşluk** skill'i kapatır/açar, **c** başka ajana kopyalar, **/** arar. |
 | **3 İstatistik** | Son 24 saatte ajan türü başına çalışma/bekleme süreleri, ajan başına skill sayısı, en çok paylaşılan skill ve Kovan'ın kendi hızı (ilk ekran, bellek, işlemci, alt süreç sayısı) canlı. |
+| **4 Makineler** | SSH zincirleri, halka teşhisi, bağlantı geçmişi, uzak terminal ve yerel/uzak skill karşılaştırması. Herdr Core gerekir. |
 
 Desteklenen skill klasörleri: Claude (`~/.claude/skills`), Codex (`~/.codex/skills`), ortak `~/.agents/skills`, Gemini, OpenCode, Cursor, Copilot, Pi. Yalnızca bilgisayarda kurulu olan ajanlar gösterilir.
 
@@ -38,7 +37,7 @@ Kapatılan skill silinmez; `~/.local/state/kovan/kapali/<ajan>/` altına taşın
 | Başlatılan süreç | **0** (açılışta bir kez tarar) | 11 (8 `skillshare … --json` + git) |
 | Ne sıklıkla | yalnızca bir şey değişince | açıkken 20 saniyede bir |
 
-Ölçüm: aynı deneme verisi (4 ajan klasörü, 25 skill), `hyperfine` ile 20 tekrar, Apple M serisi, macOS. Kovan tarafı `kovan durum --json` (tüm tarama dahil), skillshare tarafı panelin bir yenilemede çalıştırdığı komutların aynısı: [`belgeler/ss-yenile.sh`](belgeler/ss-yenile.sh). Ham sonuçlar [`belgeler/hiz-olcum.json`](belgeler/hiz-olcum.json), grafiği üreten betik [`belgeler/grafik.py`](belgeler/grafik.py).
+İlk sürümün ölçümü: aynı deneme verisi (4 ajan klasörü, 25 skill), `hyperfine` ile 20 tekrar, Apple M serisi, macOS. Kovan tarafı `kovan durum --json` (tüm tarama dahil), skillshare tarafı panelin bir yenilemede çalıştırdığı komutların aynısı: [`belgeler/ss-yenile.sh`](belgeler/ss-yenile.sh). Ham sonuçlar [`belgeler/hiz-olcum.json`](belgeler/hiz-olcum.json), grafiği üreten betik [`belgeler/grafik.py`](belgeler/grafik.py).
 
 ### Gerçek herdr-app penceresinde, 1 dakika
 
@@ -58,9 +57,9 @@ Adil olmak için: skillshare çok daha fazlasını yapar (kurma, eşitleme, MCP,
 
 Hızın kaynağı:
 
-- **Yoklama yok.** Kovan herdr'ye bir kez abone olur (`events.subscribe`); ekran yalnızca bir ajanın durumu değişince ya da bir tuşa basınca yeniden çizilir.
-- **Alt süreç yok.** Skill klasörlerini kendisi okur. Bir klasörün değişme zamanı (mtime) değişmedikçe yeniden taramaz.
-- **Tek, küçük ikili.** Zig ile yazıldı, yalnızca libc'ye bağlı, ~650 KB. Çalışma anında ek bir şey gerekmez.
+- **Ajan durumları olaylarla güncellenir.** Kovan Herdr’a `events.subscribe` ile abone olur. Makineler sekmesi ilk açıldığında yerel Core soketinden bağlantı durumunu izlemeye başlar.
+- **Yerel skill taraması Kovan içinde çalışır.** Bir klasörün değişme zamanı (mtime) değişmedikçe yeniden taramaz. SSH halka sınaması yalnızca `t` tuşuyla OpenSSH çalıştırır.
+- **Tek ikili.** Zig ile yazıldı ve libc’ye bağlı. Halka sınaması sistemdeki `/usr/bin/ssh` komutunu kullanır.
 - **Titremeyen ekran.** Her kare tek parça yazılır (senkron çıktı), terminal ara durum göstermez.
 
 ## Nasıl çalışır?
@@ -72,7 +71,7 @@ flowchart LR
     end
     S -- "events.subscribe<br/>(tek bağlantı, olay akışı)" --> K
     F[("~/.claude/skills<br/>~/.codex/skills<br/>~/.agents/skills …")] -- "okuma, mtime değişince" --> K
-    subgraph K["Kovan (tek süreç)"]
+    subgraph K["Kovan"]
         H[herdr.zig<br/>ajan durumları, süreler] --> E[main.zig<br/>ekran]
         SK[skills.zig<br/>skill envanteri] --> E
         H --> G[(gecisler.log<br/>24 saatlik geçmiş)]
@@ -134,9 +133,9 @@ kovan --version
 
 | Tuş | İş |
 |---|---|
-| `1` `2` `3`, `Tab` | sekme değiştir |
+| `1` `2` `3` `4`, `Tab` | sekme değiştir |
 | `↑↓` / `jk`, `←→` / `hl` | seç |
-| `Enter` | seçili ajanın bölmesine git |
+| `Enter` | Ajanlar’da seçili bölmeye geç, Makineler’de seçili makinede terminal aç |
 | `Boşluk` | skill'i kapat / aç |
 | `c` | skill'i seçili ajana kopyala (en yeni etkin kopyadan) |
 | `/` | ara |
@@ -144,6 +143,20 @@ kovan --version
 | `q` | çık |
 
 Ortam değişkenleri: `KOVAN_KAYNAK=herdr|core` (kaynağı zorla seç), `HC_SOCKET` (herdr-core soketi), `KOVAN_STATE_DIR` (durum klasörü).
+
+## Herdr Core ile uzak makineler
+
+Herdr App içinden Kovan’ı aç veya bir Core oturumu için `HC_SOCKET` ayarla. `4` ile Makineler’e geç.
+
+1. `a` ile formu aç. Makine adı, SSH hedefi ve virgülle ayrılmış atlama noktalarını gir. Örneğin hedef `user@son:2222` ve atlamalar `bastion,ara` olabilir. `Tab`, `~/.ssh/config` dosyasındaki açık `Host` adlarından tamamlama yapar.
+2. Formun önizlemesinde `t` ile sınayabilir, `Enter` ile Core’a kaydedebilirsin. Son makinede Herdr Core kurulu olmalı. SSH anahtarlarını ve bilinen sunucu anahtarlarını önce OpenSSH ile ayarla.
+3. Kayıtlı bir makineyi seçip `t` ile halkaları sına, `l` ile Core’dan yeniden bağlanmasını iste veya `Enter` ile zincirin sonunda terminal aç. Herdr App, terminali seçili uzak makinenin çalışma alanında açar. Kovan Herdr App’e erişemiyorsa terminalin `hc attach makine/tN` adresini gösterir. `x` ile makineyi Core listesinden kaldırabilirsin.
+
+Halka sınaması başarılı bağlantıları aynı sınama içinde yeniden kullanır, ilk başarısız halkada durur ve her yeni halkaya en fazla beş saniye verir. Özel aktarım komutlarıyla eklenmiş makineler listelenir. Halka teşhisi, doğrudan SSH hedeflerini ve desteklenen `ssh -J` / `ProxyJump` komutlarını yorumlar.
+
+Panel, bu oturumda gözlediği son 12 durum değişimini ve kopma sayısını gösterir. Son bilinen hata, bağlantı yeniden kurulduktan sonra da görünür.
+
+Bağlı bir makinede `s`, yereldeki ve uzaktaki etkin `SKILL.md` dosyalarını ajan ve skill adına göre karşılaştırır. Karşılaştırma dosyaların tamamını kapsar ve yalnızca bir tarafta bulunan veya içeriği farklı olan skill’leri listeler. `←→` sonuçları kaydırır. Uzak makinede POSIX kabuğu ve `sha256sum` veya `shasum` gerekir.
 
 ## Kendin dene (1 dakika)
 
@@ -169,6 +182,7 @@ bash demo/sahte-ajan.sh claude
 src/
   main.zig      ekran, sekmeler, tuşlar, `kovan durum`
   herdr.zig     herdr ve herdr-core bağlantısı, ajan durumları, 24 saatlik geçmiş
+  machines.zig  makine profilleri, SSH teşhisi ve uzak skill karşılaştırması
   skills.zig    skill envanteri, aç/kapat, kopyala, farklı sürüm tespiti
   sys.zig       libc yardımcıları (terminal, dosya, zaman)
 herdr-plugin.toml, kur.sh   herdr (TUI) eklentisi

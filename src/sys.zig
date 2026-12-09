@@ -1,5 +1,4 @@
-//! İşletim sistemi yardımcıları. Kovan yalnızca libc çağrıları kullanır:
-//! alt süreç başlatmaz, kabuk komutu çalıştırmaz.
+//! Terminal, dosya ve zaman için libc yardımcıları.
 const std = @import("std");
 const c = std.c;
 
@@ -60,25 +59,42 @@ pub fn close(fd: Fd) void {
     _ = c.close(fd);
 }
 
-/// Dosyanın tamamını okur (en fazla `max` bayt).
+pub const Sha256 = std.crypto.hash.sha2.Sha256;
+
+/// Dosyanın ilk max baytını okur.
 pub fn readFile(gpa: std.mem.Allocator, path: []const u8, max: usize) ![]u8 {
+    return readFileImpl(gpa, path, max, null);
+}
+
+/// Ön eki bellekte tutarken dosyanın tamamını özetler.
+pub fn readFileDigest(gpa: std.mem.Allocator, path: []const u8, max: usize, digest: *[Sha256.digest_length]u8) ![]u8 {
+    var hash = Sha256.init(.{});
+    const prefix = try readFileImpl(gpa, path, max, &hash);
+    hash.final(digest);
+    return prefix;
+}
+
+fn readFileImpl(gpa: std.mem.Allocator, path: []const u8, max: usize, hash: ?*Sha256) ![]u8 {
     var pbuf: [4096]u8 = undefined;
     const p = try cstr(&pbuf, path);
-    const fd = c.open(p, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const fd = c.open(p, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = hash != null });
     if (fd < 0) return error.OpenFailed;
-    defer _ = c.close(fd);
+    defer close(fd);
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
     var chunk: [16384]u8 = undefined;
-    while (list.items.len < max) {
-        const want = @min(chunk.len, max - list.items.len);
+    while (hash != null or list.items.len < max) {
+        const left = max - list.items.len;
+        const want = if (hash != null) chunk.len else @min(chunk.len, left);
         const n = c.read(fd, &chunk, want);
         if (n < 0) {
             if (errno(n) == .INTR) continue;
             return error.ReadFailed;
         }
         if (n == 0) break;
-        try list.appendSlice(gpa, chunk[0..@intCast(n)]);
+        const data = chunk[0..@intCast(n)];
+        if (hash) |h| h.update(data);
+        try list.appendSlice(gpa, data[0..@min(left, data.len)]);
     }
     return list.toOwnedSlice(gpa);
 }
@@ -98,9 +114,10 @@ pub const Info = struct {
     kind: Kind = .none,
     size: u64 = 0,
     mtime: i64 = 0,
+    mtime_ns: u32 = 0,
 };
 
-const RawStat = struct { mode: u32, size: u64, mtime: i64 };
+const RawStat = struct { mode: u32, size: u64, mtime: i64, mtime_ns: u32 };
 
 /// macOS'ta fstatat, Linux'ta statx (Zig'in libc bağlamasında Linux için fstatat yok).
 fn rawStat(path: [*:0]const u8, follow: bool) ?RawStat {
@@ -110,11 +127,11 @@ fn rawStat(path: [*:0]const u8, follow: bool) ?RawStat {
         var sx: linux.Statx = undefined;
         const flags: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
         if (c.statx(c.AT.FDCWD, path, flags, .{ .TYPE = true, .MODE = true, .SIZE = true, .MTIME = true }, &sx) != 0) return null;
-        return .{ .mode = sx.mode, .size = sx.size, .mtime = sx.mtime.sec };
+        return .{ .mode = sx.mode, .size = sx.size, .mtime = sx.mtime.sec, .mtime_ns = sx.mtime.nsec };
     } else {
         var st: c.Stat = undefined;
         if (c.fstatat(c.AT.FDCWD, path, &st, if (follow) 0 else c.AT.SYMLINK_NOFOLLOW) != 0) return null;
-        return .{ .mode = @intCast(st.mode), .size = @intCast(@max(st.size, 0)), .mtime = @as(i64, st.mtime().sec) };
+        return .{ .mode = @intCast(st.mode), .size = @intCast(@max(st.size, 0)), .mtime = st.mtime().sec, .mtime_ns = @intCast(st.mtime().nsec) };
     }
 }
 
@@ -125,7 +142,7 @@ pub fn stat(path: []const u8) Info {
     const st = rawStat(p, true) orelse return .{};
     const fmt = st.mode & c.S.IFMT;
     const kind: Kind = if (fmt == c.S.IFDIR) .dir else if (fmt == c.S.IFREG) .file else .other;
-    return .{ .kind = kind, .size = st.size, .mtime = st.mtime };
+    return .{ .kind = kind, .size = st.size, .mtime = st.mtime, .mtime_ns = st.mtime_ns };
 }
 
 pub fn exists(path: []const u8) bool {

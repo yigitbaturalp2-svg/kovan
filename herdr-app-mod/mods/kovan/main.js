@@ -3,22 +3,33 @@
 // tıklayınca Kovan terminal panelini sağda açar ya da açıksa ona geçer.
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, theme, run, nextCommand } from "herdr";
+import { agents, focused, spaces, terminals, theme, run, nextCommand } from "herdr";
 
 // Kovan'ın yolu. PATH'te değilse tam yolu yazın: ["/Users/ben/.local/bin/kovan"]
 const KOVAN = ["kovan"];
+let openingUntil = 0;
 
 function isKovan(t) {
   const argv = t.argv ?? [];
-  return t.state !== "finished" && argv.some((a) => a === "kovan" || a.endsWith("/kovan"));
+  return typeof t.address === "string" && !t.address.includes("/") &&
+    t.state !== "finished" && argv.some((a) => a === "kovan" || a.endsWith("/kovan"));
 }
 
 function openKovan() {
   const open = terminals().find(isKovan);
   if (open) {
+    openingUntil = 0;
     run("pane.focus", { terminal: open.address });
+    return;
+  }
+  if (Date.now() < openingUntil) return;
+  openingUntil = Date.now() + 2500;
+  const current = focused();
+  const space = spaces().find((item) => item.id === current?.space);
+  if (!space || space.machine) {
+    run("space.new", { name: "Kovan", argv: KOVAN, machine: "" });
   } else {
-    run("terminal.open", { argv: KOVAN, place: "right" });
+    run("terminal.open", { argv: KOVAN, place: current.pane ? "right" : "tab" });
   }
 }
 

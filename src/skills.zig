@@ -16,6 +16,7 @@ pub const Target = struct {
     present: bool = false,
     count: u32 = 0,
     dir_mtime: i64 = 0,
+    dir_mtime_ns: u32 = 0,
 };
 
 pub const default_targets = [_]Target{
@@ -33,9 +34,11 @@ pub const max_targets = default_targets.len;
 
 pub const CellState = enum(u8) { none, active, disabled };
 
+pub const Digest = [sys.Sha256.digest_length]u8;
+
 pub const Cell = struct {
     state: CellState = .none,
-    hash: u64 = 0,
+    hash: Digest = @splat(0),
     bytes: u64 = 0,
     files: u32 = 0,
     mtime: i64 = 0,
@@ -49,11 +52,11 @@ pub const Skill = struct {
 
     /// Etkin kopyaların içeriği birbirinden farklı mı?
     pub fn differs(self: *const Skill, n: usize) bool {
-        var first: ?u64 = null;
+        var first: ?Digest = null;
         for (self.cells[0..n]) |cell| {
             if (cell.state != .active) continue;
             if (first) |h| {
-                if (h != cell.hash) return true;
+                if (!std.mem.eql(u8, &h, &cell.hash)) return true;
             } else first = cell.hash;
         }
         return false;
@@ -80,6 +83,7 @@ pub const Inventory = struct {
 
     pub fn init(gpa: std.mem.Allocator, home: []const u8, state_dir: []const u8) !Inventory {
         var inv = Inventory{ .gpa = gpa, .home = home, .state_dir = state_dir };
+        errdefer for (&inv.targets) |t| gpa.free(t.dir);
         for (&inv.targets) |*t| t.dir = try std.fs.path.join(gpa, &.{ home, t.rel });
         return inv;
     }
@@ -106,99 +110,123 @@ pub const Inventory = struct {
     /// Klasörlerden biri değiştiyse true (yalnızca birkaç stat çağrısı).
     pub fn changed(self: *Inventory) bool {
         for (&self.targets) |*t| {
-            if (sys.stat(t.dir).mtime != t.dir_mtime) return true;
+            const info = sys.stat(t.dir);
+            if (info.mtime != t.dir_mtime or info.mtime_ns != t.dir_mtime_ns) return true;
         }
         return false;
     }
 
-    pub fn scan(self: *Inventory) !void {
-        const t0 = sys.nowUs();
-        self.clear();
-        // Görünen hedefleri öne al: ajan kurulu olanlar.
-        var order: [max_targets]Target = undefined;
-        var k: usize = 0;
-        for (self.targets) |t| {
-            const m = std.fs.path.join(self.gpa, &.{ self.home, t.marker }) catch continue;
-            defer self.gpa.free(m);
-            if (sys.exists(m)) {
-                order[k] = t;
-                k += 1;
-            }
-        }
-        self.n = k;
-        for (self.targets) |t| {
-            const m = std.fs.path.join(self.gpa, &.{ self.home, t.marker }) catch continue;
-            defer self.gpa.free(m);
-            if (!sys.exists(m)) {
-                order[k] = t;
-                k += 1;
-            }
-        }
-        self.targets = order;
+    pub const ScanMode = enum { full, summary };
 
-        for (self.targets[0..self.n], 0..) |*t, ti| {
+    pub fn scan(self: *Inventory, mode: ScanMode) !void {
+        const t0 = sys.nowUs();
+        var next = self.*;
+        next.skills = .empty;
+        errdefer {
+            next.clear();
+            next.skills.deinit(self.gpa);
+        }
+        var names: std.StringHashMap(usize) = .init(self.gpa);
+        defer names.deinit();
+
+        // Kurulu ajanları bir kez gözlemle, diziyi bu görüntüden oluştur.
+        var installed: [max_targets]bool = undefined;
+        var buf: [4096]u8 = undefined;
+        for (self.targets, &installed) |t, *present| {
+            var fba = std.heap.FixedBufferAllocator.init(&buf);
+            const marker = try std.fs.path.join(fba.allocator(), &.{ self.home, t.marker });
+            present.* = sys.exists(marker);
+        }
+        var k: usize = 0;
+        for (self.targets, installed) |t, present| {
+            if (!present) continue;
+            next.targets[k] = t;
+            k += 1;
+        }
+        next.n = k;
+        for (self.targets, installed) |t, present| {
+            if (present) continue;
+            next.targets[k] = t;
+            k += 1;
+        }
+
+        for (&next.targets, 0..) |*t, ti| {
             const info = sys.stat(t.dir);
             t.present = info.kind == .dir;
             t.dir_mtime = info.mtime;
+            t.dir_mtime_ns = info.mtime_ns;
             t.count = 0;
-            try self.scanDir(t.dir, ti, .active);
-            var buf: [4096]u8 = undefined;
-            const off = try self.disabledDir(&buf, t);
-            try self.scanDir(off, ti, .disabled);
-            for (self.skills.items) |s| {
-                if (s.cells[ti].state == .active) t.count += 1;
-            }
+            if (ti >= next.n) continue;
+            try next.scanDir(t.dir, ti, .active, &names, mode);
+            const off = try next.disabledDir(&buf, t);
+            try next.scanDir(off, ti, .disabled, &names, mode);
         }
-        for (self.targets[self.n..]) |*t| t.dir_mtime = sys.stat(t.dir).mtime;
-
-        std.mem.sort(Skill, self.skills.items, {}, struct {
+        std.mem.sort(Skill, next.skills.items, {}, struct {
             fn lt(_: void, a: Skill, b: Skill) bool {
                 return std.ascii.lessThanIgnoreCase(a.name, b.name);
             }
         }.lt);
-        self.scan_us = sys.nowUs() - t0;
-        self.scans += 1;
+        next.scan_us = sys.nowUs() - t0;
+        next.scans = self.scans + 1;
+        self.clear();
+        self.skills.deinit(self.gpa);
+        self.* = next;
     }
 
-    fn scanDir(self: *Inventory, dir: []const u8, ti: usize, state: CellState) !void {
+    fn scanDir(self: *Inventory, dir: []const u8, ti: usize, state: CellState, names: *std.StringHashMap(usize), mode: ScanMode) !void {
         var it = sys.DirIter.open(dir) orelse return;
         defer it.close();
         while (it.next()) |e| {
-            if (e.name.len == 0 or e.name[0] == '.') continue;
-            if (e.kind == .file) continue;
+            if (e.name.len == 0 or e.name[0] == '.' or e.kind == .file) continue;
+            if (state == .disabled) {
+                if (names.get(e.name)) |idx| {
+                    if (self.skills.items[idx].cells[ti].state == .active) continue;
+                }
+            }
             const path = try std.fs.path.join(self.gpa, &.{ dir, e.name });
             defer self.gpa.free(path);
             const md = try std.fs.path.join(self.gpa, &.{ path, "SKILL.md" });
             defer self.gpa.free(md);
-            const body = sys.readFile(self.gpa, md, 256 * 1024) catch continue;
-            defer self.gpa.free(body);
-            const size = sys.treeSize(self.gpa, path, 0);
-            const skill = try self.slot(e.name, body);
-            skill.cells[ti] = .{
-                .state = state,
-                .hash = std.hash.Wyhash.hash(0, body),
-                .bytes = size.bytes,
-                .files = size.files,
-                .mtime = sys.stat(md).mtime,
-                .link = sys.isSymlink(path),
+            const info = sys.stat(md);
+            if (info.kind != .file) continue;
+            var hash: Digest = undefined;
+            const preview_limit: usize = if (mode == .full) 256 * 1024 else 0;
+            const body = sys.readFileDigest(self.gpa, md, preview_limit, &hash) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                continue;
             };
+            defer self.gpa.free(body);
+            const skill = try self.slot(names, e.name, body);
+            var cell: Cell = .{ .state = state, .hash = hash };
+            if (mode == .full) {
+                const size = sys.treeSize(self.gpa, path, 0);
+                cell.bytes = size.bytes;
+                cell.files = size.files;
+                cell.mtime = info.mtime;
+                cell.link = e.link or (e.kind == .other and sys.isSymlink(path));
+            }
+            skill.cells[ti] = cell;
+            if (state == .active) self.targets[ti].count += 1;
         }
     }
 
-    fn slot(self: *Inventory, name: []const u8, body: []const u8) !*Skill {
-        for (self.skills.items) |*s| {
-            if (std.mem.eql(u8, s.name, name)) {
-                if (s.desc.len == 0) {
-                    self.gpa.free(s.desc);
-                    s.desc = try self.gpa.dupe(u8, description(body));
-                }
-                return s;
+    fn slot(self: *Inventory, names: *std.StringHashMap(usize), name: []const u8, body: []const u8) !*Skill {
+        if (names.get(name)) |idx| {
+            const skill = &self.skills.items[idx];
+            if (skill.desc.len == 0) {
+                const replacement = try self.gpa.dupe(u8, description(body));
+                self.gpa.free(skill.desc);
+                skill.desc = replacement;
             }
+            return skill;
         }
-        try self.skills.append(self.gpa, .{
-            .name = try self.gpa.dupe(u8, name),
-            .desc = try self.gpa.dupe(u8, description(body)),
-        });
+        try self.skills.ensureUnusedCapacity(self.gpa, 1);
+        try names.ensureUnusedCapacity(1);
+        const owned_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned_name);
+        const desc = try self.gpa.dupe(u8, description(body));
+        names.putAssumeCapacity(owned_name, self.skills.items.len);
+        self.skills.appendAssumeCapacity(.{ .name = owned_name, .desc = desc });
         return &self.skills.items[self.skills.items.len - 1];
     }
 
@@ -308,4 +336,55 @@ test "frontmatter description" {
     try std.testing.expectEqualStrings("tırnaklı", description("---\ndescription: \"tırnaklı\"\n---"));
     try std.testing.expectEqualStrings("çok satır", description("---\ndescription: >\n  çok satır\n---"));
     try std.testing.expectEqualStrings("", description("# başlık yok"));
+}
+
+test "inventory hashes the full skill and keeps an installed copy active" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const home_len = try tmp.dir.realPath(io, &path_buf);
+    const home = path_buf[0..home_len];
+    const prefix = try gpa.alloc(u8, 256 * 1024 + 1);
+    defer gpa.free(prefix);
+    @memset(prefix, 'a');
+
+    const folders = [_][]const u8{
+        ".claude/skills/example",
+        ".codex/skills/example",
+        "kapali/claude/example",
+    };
+    const paths = [_][]const u8{
+        folders[0] ++ "/SKILL.md",
+        folders[1] ++ "/SKILL.md",
+        folders[2] ++ "/SKILL.md",
+    };
+    for (folders) |folder| {
+        const path = try std.fs.path.join(gpa, &.{ home, folder });
+        defer gpa.free(path);
+        try sys.makePath(path);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[0], .data = prefix });
+    prefix[prefix.len - 1] = 'b';
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[1], .data = prefix });
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[2], .data = "eski kapalı kopya" });
+
+    var inv = try Inventory.init(gpa, home, home);
+    defer inv.deinit();
+    try inv.scan(.full);
+    try std.testing.expectEqual(@as(usize, 1), inv.totalUnique());
+    try std.testing.expectEqual(@as(usize, 1), inv.differing());
+    try std.testing.expectEqual(@as(usize, 0), inv.disabledCount());
+    try std.testing.expectEqual(@as(u32, 1), inv.targets[0].count);
+    try std.testing.expectEqual(@as(u32, 1), inv.targets[1].count);
+    try std.testing.expect(!inv.changed());
+
+    try inv.scan(.summary);
+    try std.testing.expectEqual(@as(usize, 1), inv.totalUnique());
+    try std.testing.expectEqual(@as(usize, 1), inv.differing());
+    try std.testing.expectEqual(@as(usize, 0), inv.disabledCount());
+    try std.testing.expectEqual(@as(u32, 1), inv.targets[0].count);
+    try std.testing.expectEqual(@as(u32, 1), inv.targets[1].count);
+    try std.testing.expectEqual(@as(u32, 0), inv.skills.items[0].cells[0].files);
 }

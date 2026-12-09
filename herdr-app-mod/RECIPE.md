@@ -1,6 +1,6 @@
 # Kovan
 
-A slim bar under the work area showing how many agents are working, waiting for you, done and idle. Click it (or `ctrl-shift-k`, or "Kovan" in the command palette) and Kovan opens on the right: a fast terminal panel with per-agent stats, a 10-minute timeline, and a skill manager that shows which skill is in which agent, flags different versions, and turns skills off/on or copies them between agents. Kovan is one small native binary (Zig, ~650 KB). It subscribes to herdr-core events instead of polling and starts no subprocesses.
+A slim bar under the work area showing how many agents are working, waiting for you, done and idle. Click it (or `ctrl-shift-k`, or "Kovan" in the command palette) and Kovan opens on the right: a fast terminal panel with per-agent stats, a 10-minute timeline, and a skill manager that shows which skill is in which agent, flags different versions, and turns skills off/on or copies them between agents. Kovan is a native Zig binary. It subscribes to Herdr Core agent events and starts OpenSSH only for a manual hop test.
 
 ![Kovan](preview.png)
 
@@ -10,23 +10,24 @@ A slim bar under the work area showing how many agents are working, waiting for 
 - On the left, an amber hexagon icon (`working` color) and "Kovan" in `foreground`.
 - Four counters, each a 7px dot plus a number and a word: `working` "çalışıyor", `blocked` "onay bekliyor", `done` "bitti", `idle` "boşta".
 - On the right, when any agent is blocked: "N ajan seni bekliyor" in `blocked`. After it, "aç ⌃⇧K" in `dim`.
-- The Kovan panel itself is a terminal (`terminal.open {argv: ["kovan"], place: "right"}`) with three tabs:
+- The Kovan panel itself is a terminal (`terminal.open {argv: ["kovan"], place: "right"}`) with four tabs:
   - **Ajanlar:** every agent with status, time in state, total working and waiting time, approval count, average wait, and a 60-cell timeline (10 s per cell).
   - **Skiller:** a skill × agent matrix. ● active, ◆ different content across agents, ○ turned off, · missing.
-  - **İstatistik:** per-agent-type totals for the last 24 h, skills per agent, and Kovan's own first-frame time, memory, CPU and subprocess count (always 0).
+  - **İstatistik:** per-agent-type totals for the last 24 h, skills per agent, and Kovan's own first-frame time, memory, CPU and subprocess count.
+  - **Makineler:** machine health, SSH jump chains, manual hop checks, remote shells, and skill comparison.
 
 **How it behaves:**
 
 - Counts come from `agents()`, so they change the moment an agent's status changes. The mod has no timers and does no polling.
 - Statuses: working = `working` dot, blocked = `blocked` dot plus the right-side warning, done = `done` dot, idle = `idle` dot.
-- Click anywhere on the bar, or press `ctrl-shift-k`: if a Kovan terminal is already open, `pane.focus {terminal}` goes to it. Otherwise `terminal.open` puts a new one on the right. It never opens a second copy.
+- Click anywhere on the bar, or press `ctrl-shift-k`: if a Kovan terminal is already open, `pane.focus {terminal}` goes to it. Otherwise `terminal.open` puts a new one on the right of the focused pane. An empty window creates a local Kovan space. It never opens a second copy.
 - Hovering the bar tints it with `hover`.
 - Inside the panel:
   - ↑↓←→ select.
   - Enter jumps to the agent. Kovan sends `agent.focus` over `herdr-app.sock`.
   - Space turns the selected skill off or on. It moves the skill to `~/.local/state/kovan/kapali/<agent>/`; nothing is deleted.
   - `c` copies the skill from the newest active copy.
-  - `/` filters, `r` rescans, 1/2/3 or Tab switch tabs, `q` quits.
+  - `/` filters, `r` rescans, 1/2/3/4 or Tab switch tabs, `q` quits.
 
 **Built from:**
 
